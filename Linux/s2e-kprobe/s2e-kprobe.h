@@ -198,7 +198,11 @@ static struct kretprobe kp_trap = {
 static int handler_segfault_entry(struct kprobe *p, struct pt_regs *regs);
 
 static struct kprobe kp_segfault = {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5,3,0)
     .symbol_name = "force_sig_info",
+#else
+    .symbol_name = "force_sig_info_to_task",
+#endif
     .pre_handler = handler_segfault_entry,
 };
 

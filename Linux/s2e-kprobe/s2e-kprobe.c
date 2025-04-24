@@ -144,8 +144,15 @@ static int handler_trap_return(struct kretprobe_instance *p, struct pt_regs *reg
 static int handler_segfault_entry(struct kprobe *p, struct pt_regs *regs) {
     siginfo_t *info;
     struct task_struct *tsk;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5.3.0)
     tsk = (struct task_struct *) regs->dx;
     info = (siginfo_t *) regs->si;
+#else
+    tsk = (struct task_struct *) regs->si;
+    info = (siginfo_t *) regs->di;
+#endif
+
 #ifdef S2E_ENABLED
     s2e_linux_segfault(current, task_pt_regs(tsk)->ip, (uint64_t)info->si_addr, 0);
 #endif
