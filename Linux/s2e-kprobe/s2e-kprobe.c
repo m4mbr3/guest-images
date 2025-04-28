@@ -87,17 +87,17 @@ static int handler_mprotect_return(struct kretprobe_instance *p, struct pt_regs 
 
 
 /* panic */
-//TODO panic needs some fixing
+// TODO: Find a way to retrieve the panic message to send to s2e.
+//
+// The original instrumentation of s2e in the kernel is able to retrieve
+// the message of the panic. However, through kprobe we cannot invoke va_arg
+// macro to replicate what the kernel does. So, at the moment, we just send the
+// panic information to the linux monitor with a generic message.
 static int handler_panic_entry(struct kprobe *p, struct pt_regs *regs) {
-    const char *fmt = (const char *)regs->di;
-    static char buf[1024];
-    va_list args;
-    //va_start(args, fmt);
-    /*vsnprintf(buf, sizeof(buf), fmt, args);*/
-    //va_end(args);
+    static char buf[] = "Currently panic message not available.";
 
 #ifdef S2E_ENABLED
-    /*s2e_linux_kernel_panic(buf, sizeof(buf));*/
+    s2e_linux_kernel_panic(buf, sizeof(buf));
 #endif
     return 0;
 }
