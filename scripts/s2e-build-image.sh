@@ -27,8 +27,7 @@ KERNEL="6.8-rc1"
 ARCH="amd64"
 REPO="http://de.archive.ubuntu.com/ubuntu"
 CORES=`nproc --all`
-SWAPFS_SIZE="4G"
-QCOW_SIZE="30"
+RAW_IMAGE_SIZE="30"
 SKIP=""
 NBD_DEV=/dev/nbd0
 COMPILER=gcc
@@ -65,7 +64,7 @@ read_commandline() {
         while true; do
             case "${1}" in
             -s|--size)
-                QCOW_SIZE=${2}
+                RAW_IMAGE_SIZE=${2}
                 ;;
             -c|--cores)
                 CORES=${2}
@@ -149,8 +148,7 @@ install_s2e_packages() {
 
     cat /etc/apt/sources.list.bak | head -n1 | cut -d " " -f2 | xargs -I {} printf "deb {} ${DISTRO} main \ndeb {} ${DISTRO}-updates main \ndeb {} ${DISTRO} universe\n " > /etc/apt/sources.list
 
-    echo "/dev/sda1     none    swap    sw              0 0" > /etc/fstab
-    echo "/dev/sda2     /       ext4    errors=remount-ro 0 1" >> /etc/fstab
+    echo "/dev/sda1     /       ext4    errors=remount-ro 0 1" >> /etc/fstab
 
     # adding s2e user with home directory
     groupadd s2e
@@ -213,7 +211,7 @@ install_grub() {
     # updating grub
     grub-install /dev/nbd0
     grub-mkconfig -o /boot/grub/grub.cfg
-    sed -i 's/nbd0p2/sda2/g' /boot/grub/grub.cfg
+    sed -i 's/nbd0p1/sda1/g' /boot/grub/grub.cfg
 END
     umount ${MNTDIR}/dev/pts
     umount ${MNTDIR}/dev
@@ -308,8 +306,8 @@ load_uuid() {
 }
 
 mount_rootfs() {
-    log "Mounting ${NBD_DEV}p2 at ${MNTDIR}"; {
-        mount ${NBD_DEV}p2 ${MNTDIR}
+    log "Mounting ${NBD_DEV}p1 at ${MNTDIR}"; {
+        mount ${NBD_DEV}p1 ${MNTDIR}
     }
 }
 
@@ -321,19 +319,17 @@ umount_rootfs() {
 
 format_image() {
     parted ${NBD_DEV} --script mklabel msdos
-    parted ${NBD_DEV} -a optimal --script mkpart primary linux-swap 1M ${SWAPFS_SIZE}
-    parted ${NBD_DEV} -a optimal --script mkpart primary ext4 ${SWAPFS_SIZE} 100%
-    mkswap ${NBD_DEV}p1
-    mkfs.ext4 -F ${NBD_DEV}p2
+    parted ${NBD_DEV} -a optimal --script mkpart primary ext4 100M 100%
+    mkfs.ext4 -F ${NBD_DEV}p1
 }
 
 prepare_image() {
     log "Preparing the image"; {
     if ! test -f ${QEMUIMG}; then
-        qemu-img create -f raw ${QEMUIMG}  ${QCOW_SIZE}G
+        qemu-img create -f raw ${QEMUIMG}  ${RAW_IMAGE_SIZE}G
         chown ${SUDO_USER}:${SUDO_USER} ${QEMUIMG}
     else
-        warn "The image ${QEMUIMG} already exist"; {}
+        warn "The image ${QEMUIMG} already exist"; 
     fi
     }
 }
@@ -472,7 +468,7 @@ main() {
     }
 
     log Preparing kernel version; {
-        # Initialize vaiours directories
+        # Initialize the various directories
         if skip_step "init_workdir"; then
             init_workdir
         else
