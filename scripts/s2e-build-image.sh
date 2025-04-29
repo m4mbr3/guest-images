@@ -277,6 +277,11 @@ init_build_s2e_module() {
     log "Installing s2e kernel module"; {
         rsync -az --partial $S2EKERNMODDIR $WORKDIR/ --exclude .git
     }
+    log "Creating symlink to common headers"; {
+        rsync -az --partial $S2EKERNMODDIR/../common/include/s2e/monitors $WORKDIR/s2e-kprobe/include/s2e
+        rsync -az --partial $S2EKERNMODDIR/../common/include/s2e/s2e.h $WORKDIR/s2e-kprobe/include/s2e
+        rsync -az --partial $S2EKERNMODDIR/../common/include/s2e/opcodes.h $WORKDIR/s2e-kprobe/include/s2e
+    }
     log "Compiling s2e kernel module against current kernel"; {
         make -C $WORKDIR/s2e-kprobe CC=$COMPILER KERNELPATH=$KERNELPATH KERNELFULL=$KERNELFULL WORKDIR=$WORKDIR
     }
@@ -428,7 +433,7 @@ main() {
     GUESTIMG=${S2EDIR}/source/guest-images # Default guest-images directory
     S2ELINUX=${GUESTIMG}/Linux # Default Linux guest-images Linux directory
     KERNCONFDIR=${S2ELINUX}/configs # New kernel configs file for version 4.0/5.0/6.0
-    S2EKERNMODDIR=${S2ELINUX}/s2e-kprobe # Folder for S2E kprobe kernel module
+    S2EKERNMODDIR=${S2EDIR}/source/s2e/guest/s2e-kprobe # Folder for S2E kprobe kernel module
     OVERRIDE=${S2ELINUX}/override.conf # Default override file location to autologin
     S2EHOME=${S2ELINUX}/s2e_home # Default s2e home files
     WORKDIR=${IMAGEDIR}/.tmp-output/${DISTRO}-${KERNEL} # Default .tmp-output working directory for intermediate build files. Naming of the folder differ tho. 
