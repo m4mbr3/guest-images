@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "images": {
+    "debootstrap-linux": {
+      "name": "Debootstrap Linux (dynamic kernel tag)",
+      "image_group": "linux",
+      "script": "scripts/debootstrap-build-image.sh",
+      "kernel_tag_flag": "--kernel",
+      "config_dir_flag": "--config-dir",
+      "kernel_tag_regex": "^v?[0-9]+\\.[0-9]+(?:\\.[0-9]+)?(?:-rc[0-9]+)?$"
+    },
+    "buildroot-linux": {
+      "name": "Buildroot Linux (dynamic kernel tag)",
+      "image_group": "linux",
+      "script": "scripts/buildroot-build-image.sh",
+      "kernel_tag_flag": "--kernel-tag",
+      "config_dir_flag": "--config-dir",
+      "kernel_tag_regex": "^v?[0-9]+\\.[0-9]+(?:\\.[0-9]+)?(?:-rc[0-9]+)?$"
+    }
+  }
+}
