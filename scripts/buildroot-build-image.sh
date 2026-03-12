@@ -5,6 +5,7 @@ set -euo pipefail
 APP_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 S2E_ROOT=$(cd -- "${SCRIPT_DIR}/../../.." && pwd -P)
+. "${SCRIPT_DIR}/common-build-image-utils.sh"
 WORKSPACE_ROOT="${S2E_ROOT}/buildroot-build-workspace"
 BUILDROOT_VERSION="2025.11"
 BUILDROOT_TARBALL="buildroot-${BUILDROOT_VERSION}.tar.gz"
@@ -29,61 +30,42 @@ SKIP_PHASES=""
 KMOD_KERNEL_RELEASE=""
 KMOD_REBUILT=0
 
-info() { printf '\033[0;32m->\033[m %s.\n' "$*"; }
-warn() { printf '\033[0;33m->\033[m %s.\n' "$*"; }
-error() { printf '\033[0;31m->\033[m %s.\n' "$*" >&2; exit 1; }
+print_help() {
+    local option_lines=(
+        "-h, --help                          Show this help message"
+        "-kt, --kernel-tag <vX.Y.Z|vX.Y-rcN> Kernel tag to build"
+        "-cd, --config-dir <path>            Directory containing x.x.config files"
+        "-S, --skip <list>                   Comma-separated list of phases to skip by name or number"
+        "                                    Supported phases: build|1, kprobe|2, output|3, snapshot|4, manifest|5"
+    )
+    local note_lines=(
+        "If --config-dir is omitted, the default is ${DEFAULT_CONFIG_DIR}."
+        "The script builds images under ${WORKSPACE_ROOT} and publishes the final image under \${S2EDIR}/images/buildroot-<kernel-tag>."
+    )
 
-check_dep() { command -v "$1" >/dev/null 2>&1 || error "Dependency '$1' not found."; }
-
-abs_path_from_base() {
-    local in_path="$1"
-    local base_dir="$2"
-
-    if [[ "${in_path}" = /* ]]; then
-        printf '%s\n' "${in_path}"
-    else
-        printf '%s\n' "${base_dir}/${in_path}"
-    fi
+    print_script_help \
+        "${APP_NAME}" \
+        "Build a Buildroot-based S2E image, snapshot, and manifest." \
+        "${APP_NAME} --kernel-tag <vX.Y.Z|vX.Y-rcN> [--config-dir <path>] [--skip <phases>]" \
+        option_lines \
+        note_lines
 }
 
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
-            --kernel-tag) KERNEL_TAG="$2"; shift 2 ;;
-            --config-dir) CONFIG_DIR="$2"; shift 2 ;;
-            --skip)       SKIP_PHASES="$2"; shift 2 ;;
+            -h|--help)    print_help; exit 0 ;;
+            -kt|--kernel-tag) KERNEL_TAG="$2"; shift 2 ;;
+            -cd|--config-dir) CONFIG_DIR="$2"; shift 2 ;;
+            -S|--skip)       SKIP_PHASES="$2"; shift 2 ;;
             *) error "Unknown option: $1" ;;
         esac
     done
     if [ -z "$KERNEL_TAG" ]; then
-        error "Usage: $0 --kernel-tag <vX.Y.Z> [--config-dir <path>] [--skip 1,2,3,4,5]"
+        print_help
+        error "Missing required option: --kernel-tag"
     fi
     if [ -z "$CONFIG_DIR" ]; then CONFIG_DIR="${DEFAULT_CONFIG_DIR}"; fi
-}
-
-phase_name_to_num() {
-    case "$1" in
-        build) echo 1 ;;
-        kprobe) echo 2 ;;
-        output) echo 3 ;;
-        snapshot) echo 4 ;;
-        manifest) echo 5 ;;
-        *) echo "$1" ;;
-    esac
-}
-
-should_run_phase() {
-    local phase_key="$1"
-    local phase_num
-    phase_num=$(phase_name_to_num "$phase_key")
-
-    # Accept either numeric IDs or explicit names in --skip
-    if [[ ",${SKIP_PHASES}," == *",${phase_key},"* ]] || [[ ",${SKIP_PHASES}," == *",${phase_num},"* ]]; then
-        info "Skipping Phase ${phase_key}"
-        return 1
-    else
-        return 0
-    fi
 }
 
 # Phase 1: Buildroot (Out-of-Tree Kernel Compilation)
@@ -111,23 +93,18 @@ EOF
     chmod +x support/scripts/check-kernel-headers.sh
 
     # Generate Config Fragments
+    # This is where we can inject any temporary custom .config fragments to fix Buildroot's default kernel configuration,
+    # without modifying the original config files.
     cat > "${BUILD_OUTPUT_DIR}/kernel_fixes.fragment" <<EOF
-# CONFIG_KEXEC is not set
-# CONFIG_CC_STACKPROTECTOR_STRONG is not set
-# CONFIG_DEBUG_INFO_BTF is not set
 EOF
 
     # Kernel Version Handling
-    local kernel_version=$(echo "${KERNEL_TAG}" | sed 's/^v//')
-    local major_ver=$(echo "${kernel_version}" | cut -d'.' -f1)
-
-    local config_filename=""
-    case ${major_ver} in
-        4) config_filename="4.0.config" ;;
-        5) config_filename="5.0.config" ;;
-        6) config_filename="6.0.config" ;;
-        *) error "Unsupported major kernel version: ${major_ver}" ;;
-    esac
+    local kernel_version
+    local major_ver
+    local config_filename
+    kernel_version=$(kernel_version_from_tag "${KERNEL_TAG}")
+    major_ver=$(kernel_major_version_from_tag "${KERNEL_TAG}")
+    config_filename=$(kernel_config_filename_from_tag "${KERNEL_TAG}")
 
     local kernel_config_file="${CONFIG_DIR_ABS}/${config_filename}"
     if [ ! -f "${kernel_config_file}" ]; then error "Config not found at: ${kernel_config_file}"; fi
@@ -135,16 +112,7 @@ EOF
     # Fetch Kernel 
     local kernel_tarball_name=""
     local kernel_url=""
-
-    if [[ "${KERNEL_TAG}" == *"rc"* ]]; then
-        # RC versions are .tar.gz
-        kernel_tarball_name="linux-${kernel_version}.tar.gz"
-        kernel_url="https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/snapshot/${kernel_tarball_name}"
-    else
-        # Stable versions are .tar.xz
-        kernel_tarball_name="linux-${kernel_version}.tar.xz"
-        kernel_url="https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/${kernel_tarball_name}"
-    fi
+    kernel_tarball_info_from_tag "${KERNEL_TAG}" kernel_tarball_name kernel_url
 
     local kernel_tarball_path="${TEMP_DIR}/${kernel_tarball_name}"
 
@@ -280,25 +248,8 @@ phase2_kprobe() {
 
     KMOD_KERNEL_RELEASE="${krel}"
     local cached_module="${KMOD_CACHE_ROOT}/${KMOD_KERNEL_RELEASE}/current/s2e-kprobe.ko"
-    local needs_rebuild=1
 
-    if [ -f "${cached_module}" ]; then
-        needs_rebuild=0
-
-        if find "${S2E_KPROBE_SRC_DIR_ABS}" -type f \( -name '*.c' -o -name '*.h' -o -name 'Makefile' -o -name 'Kbuild' \) -newer "${cached_module}" | grep -q .; then
-            needs_rebuild=1
-        fi
-
-        if [ ${needs_rebuild} -eq 0 ] && [ -f "${kdir}/Module.symvers" ] && [ "${kdir}/Module.symvers" -nt "${cached_module}" ]; then
-            needs_rebuild=1
-        fi
-
-        if [ ${needs_rebuild} -eq 0 ] && [ -f "${kdir}/include/generated/utsrelease.h" ] && [ "${kdir}/include/generated/utsrelease.h" -nt "${cached_module}" ]; then
-            needs_rebuild=1
-        fi
-    fi
-
-    if [ ${needs_rebuild} -eq 0 ]; then
+    if s2e_kmod_cache_is_current "${S2E_KPROBE_SRC_DIR_ABS}" "${cached_module}" "${kdir}"; then
         info "s2e-kprobe cache is up to date for kernel ${KMOD_KERNEL_RELEASE} - skipping compilation"
         KMOD_REBUILT=0
     else
@@ -320,17 +271,7 @@ phase2_kprobe() {
     if [ "${KMOD_REBUILT}" -eq 0 ] && [ -f "${cached_module}" ]; then
         info "s2e-kprobe cache already up to date for ${KMOD_KERNEL_RELEASE} - skipping publication"
     else
-    local build_id
-    local release_cache_dir
-    build_id="$(date +%Y%m%d-%H%M%S)"
-    release_cache_dir="${KMOD_CACHE_ROOT}/${krel}/${build_id}"
-
-    mkdir -p "${release_cache_dir}"
-    cp "${compiled_module}" "${release_cache_dir}/s2e-kprobe.ko"
-    ln -sfn "${build_id}" "${KMOD_CACHE_ROOT}/${krel}/current"
-
-    info "Published module: ${release_cache_dir}/s2e-kprobe.ko"
-    info "Updated current link: ${KMOD_CACHE_ROOT}/${krel}/current"
+    publish_s2e_kmod_to_cache "${KMOD_CACHE_ROOT}" "${krel}" "${compiled_module}"
     fi
 
     cd "${TOP_DIR}"
@@ -396,9 +337,7 @@ phase4_snapshot() {
     # CRITICAL: Always create a fresh image.raw.s2e and remove old .ready file.
     # The S2E block driver (block/s2e.c) stores st_mtime of the base image
     # inside .ready. If the base image is ever re-created the timestamp changes, and loading the snapshot fails.
-    info "Creating fresh image.raw.s2e from image.raw..."
-    rm -f "${image_path}" "${image_path}.ready"
-    cp --reflink=auto "${image_raw}" "${image_path}"
+    create_fresh_snapshot_image "${image_raw}" "${image_path}"
 
     info "Booting VM with -enable-serial-commands..."
     info "S99s2e will send 'savevm ready' via serial when the system is stable."
@@ -425,39 +364,9 @@ phase4_snapshot() {
     # Wait for snapshot to be created 
     # (max 90 seconds, adjustable if machine is slower and more heavy)
     local timeout=90
-    local elapsed=0
-    info "Waiting for snapshot file to appear (PID: ${qemu_pid})..."
-    
-    while [ $elapsed -lt $timeout ]; do
-        if [ -f "${image_path}.ready" ]; then
-            info "Snapshot file detected!"
-            sleep 2
-            kill $qemu_pid 2>/dev/null || true
-            wait $qemu_pid 2>/dev/null || true
-            break
-        fi
-        sleep 2
-        elapsed=$((elapsed + 2))
-        
-        # Check if QEMU is still running
-        if ! kill -0 $qemu_pid 2>/dev/null; then
-            warn "QEMU exited early"
-            break
-        fi
-    done
-    
-    if [ $elapsed -ge $timeout ]; then
-        warn "Timeout waiting for snapshot. Killing QEMU..."
-        kill -9 $qemu_pid 2>/dev/null || true
-    fi
+    wait_for_snapshot_ready "${image_path}" "${qemu_pid}" "${timeout}" "QEMU exited early" "Timeout waiting for snapshot. Killing QEMU..."
 
     echo ""
-    
-    # Check if snapshot file was created
-    if [ ! -f "${image_path}.ready" ]; then
-        error "Snapshot file ${image_path}.ready was not created!"
-        exit 1
-    fi
 
     # Verify timestamp consistency
     local base_mtime=$(stat -c %Y "${image_path}")
@@ -470,7 +379,7 @@ phase5_manifest() {
     info "Starting Phase 5: Generating S2E Manifest"
 
     local kernel_version
-    kernel_version=$(echo "${KERNEL_TAG}" | sed 's/^v//')
+    kernel_version=$(kernel_version_from_tag "${KERNEL_TAG}")
     local entry_key="buildroot-${KERNEL_TAG}"
 
     info "Generating ${IMAGE_DIR}/image.json..."
