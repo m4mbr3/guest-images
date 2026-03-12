@@ -27,11 +27,12 @@ set -euo pipefail
 APP_NAME=$(basename "$0")
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 S2E_ROOT=$(cd -- "${SCRIPT_DIR}/../../.." && pwd -P)
+. "${SCRIPT_DIR}/common-build-image-utils.sh"
 
 # S2E Environment root (override via: export S2EDIR=/path/to/dev)
 : "${S2EDIR:=${S2E_ROOT}}"
 
-# Command Line Arguments (with defaults)
+# Command Line Arguments
 KERNEL_TAG=""
 DISTRO="jammy"
 ARCH="amd64"
@@ -44,63 +45,48 @@ KERNELPATH=""
 KMOD_KERNEL_RELEASE=""
 KMOD_REBUILT=0
 
-info() { printf '\033[0;32m->\033[m %s.\n' "$*"; }
-warn() { printf '\033[0;33m->\033[m %s.\n' "$*"; }
-error() { printf '\033[0;31m->\033[m %s.\n' "$*" >&2; exit 1; }
+print_help() {
+    local option_lines=(
+        "-h, --help                         Show this help message"
+        "-kt, --kernel-tag <vX.Y.Z|X.Y-rcN> Kernel tag to build"
+        "-d, --distro <name>                Distribution name to bootstrap (default: ${DISTRO})"
+        "-s, --size <GB>                    Raw image size in gigabytes (default: ${RAW_SIZE})"
+        "-c, --cores <N>                    Number of build cores to use (default: ${CORES})"
+        "-C, --compiler <cc>                Compiler for kernel and module builds (default: ${COMPILER})"
+        "-k, --kernel-path <path>           Reuse an existing kernel source tree instead of fetching one"
+        "-S, --skip <list>                  Comma-separated list of phases to skip by name or number"
+        "                                   Supported phases: build|1, kprobe|2, output|3, snapshot|4, manifest|5"
+    )
+    local note_lines=(
+        "The default image root is \${S2EDIR}/images unless S2E_IMAGE_DIR is set."
+        "If --kernel-path points inside another images tree, setup_environment may infer IMAGEDIR from it."
+    )
 
-check_dep() { command -v "$1" >/dev/null 2>&1 || error "Dependency '$1' not found."; }
-
-abs_path_from_base() {
-    local in_path="$1"
-    local base_dir="$2"
-
-    if [[ "${in_path}" = /* ]]; then
-        printf '%s\n' "${in_path}"
-    else
-        printf '%s\n' "${base_dir}/${in_path}"
-    fi
+    print_script_help \
+        "${APP_NAME}" \
+        "Build a debootstrap-based S2E image, snapshot, and manifest." \
+        "${APP_NAME} --kernel-tag <vX.Y.Z|X.Y-rcN> [--distro <name>] [--size <GB>] [--cores <N>] [--compiler <cc>] [--kernel-path <path>] [--skip <phases>]" \
+        option_lines \
+        note_lines
 }
 
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
-            --kernel-tag) KERNEL_TAG="$2"; shift 2 ;;
-            --distro)     DISTRO="$2"; shift 2 ;;
-            --size)       RAW_SIZE="$2"; shift 2 ;;
-            --cores)      CORES="$2"; shift 2 ;;
-            --compiler)   COMPILER="$2"; shift 2 ;;
-            --kernel-path) KERNELPATH="$2"; shift 2 ;;
-            --skip)       SKIP_PHASES="$2"; shift 2 ;;
+            -h|--help)    print_help; exit 0 ;;
+            -kt|--kernel-tag) KERNEL_TAG="$2"; shift 2 ;;
+            -d|--distro)     DISTRO="$2"; shift 2 ;;
+            -s|--size)       RAW_SIZE="$2"; shift 2 ;;
+            -c|--cores)      CORES="$2"; shift 2 ;;
+            -C|--compiler)   COMPILER="$2"; shift 2 ;;
+            -k|--kernel-path) KERNELPATH="$2"; shift 2 ;;
+            -S|--skip)       SKIP_PHASES="$2"; shift 2 ;;
             *) error "Unknown option: $1" ;;
         esac
     done
     if [ -z "$KERNEL_TAG" ]; then
-        error "Usage: $0 --kernel-tag <vX.Y.Z|X.Y-rcN> [--distro <name>] [--size <GB>] [--cores <N>] [--compiler <cc>] [--kernel-path <path>] [--skip 1,2,3,4,5]"
-    fi
-}
-
-phase_name_to_num() {
-    case "$1" in
-        build) echo 1 ;;
-        kprobe) echo 2 ;;
-        output) echo 3 ;;
-        snapshot) echo 4 ;;
-        manifest) echo 5 ;;
-        *) echo "$1" ;;
-    esac
-}
-
-should_run_phase() {
-    local phase_key="$1"
-    local phase_num
-    phase_num=$(phase_name_to_num "$phase_key")
-
-    # Accept either numeric IDs or explicit names in --skip
-    if [[ ",${SKIP_PHASES}," == *",${phase_key},"* ]] || [[ ",${SKIP_PHASES}," == *",${phase_num},"* ]]; then
-        info "Skipping Phase ${phase_key}"
-        return 1
-    else
-        return 0
+        print_help
+        error "Missing required option: --kernel-tag"
     fi
 }
 
@@ -166,10 +152,6 @@ setup_environment() {
         error "IMAGEDIR is not writable: ${IMAGEDIR}. Set S2E_IMAGE_DIR to a user-writable path."
     fi
 }
-
-# ===========================================================================
-# Inner (granular) functions — core shell commands are UNCHANGED
-# ===========================================================================
 
 run_debootstrap() {
     EXTRAS="vim,openssh-server,build-essential,gcc,g++,gdb,git,grub-pc,sudo,python3,initramfs-tools,grub-pc,grub-common,binutils"
@@ -277,22 +259,15 @@ fetch_kernel() {
     info "Fetching kernel source for ${KERNEL}..."
 
     # Clean version strings (v5.10.220 -> 5.10.220)
-    local kernel_version="${KERNEL#v}"
-    local major_ver="${kernel_version%%.*}"
+    local kernel_version
+    local major_ver
+    kernel_version=$(kernel_version_from_tag "${KERNEL}")
+    major_ver=$(kernel_major_version_from_tag "${KERNEL}")
 
     # Determine URL and Filename based on RC vs Stable
     local kernel_tarball_name=""
     local kernel_url=""
-
-    if [[ "${KERNEL}" == *"rc"* ]]; then
-        # RC versions (Git Snapshots) are .tar.gz
-        kernel_tarball_name="linux-${kernel_version}.tar.gz"
-        kernel_url="https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/snapshot/${kernel_tarball_name}"
-    else
-        # Stable versions (CDN) are .tar.xz
-        kernel_tarball_name="linux-${kernel_version}.tar.xz"
-        kernel_url="https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/${kernel_tarball_name}"
-    fi
+    kernel_tarball_info_from_tag "${KERNEL}" kernel_tarball_name kernel_url
 
     local kernel_tarball_path="${WORKDIR}/${kernel_tarball_name}"
 
@@ -343,28 +318,11 @@ install_kernel() {
 }
 
 config_kernel() {
-    # Clean the version string
-    local clean_ver="${KERNEL#v}"
-    local major_ver="${clean_ver%%.*}"
+    local major_ver
+    major_ver=$(kernel_major_version_from_tag "${KERNEL}")
+    CONFNAME=$(kernel_config_filename_from_tag "${KERNEL}")
 
-    # Select config file based on Major version
-    case ${major_ver} in
-        4)
-            echo "Version 4.x detected"
-            CONFNAME="4.0.config"
-            ;;
-        5)
-            echo "Version 5.x detected"
-            CONFNAME="5.0.config"
-            ;;
-        6)
-            echo "Version 6.x detected"
-            CONFNAME="6.0.config"
-            ;;
-        *)
-            error "Could not detect supported kernel version from ${KERNEL} (major: ${major_ver})"
-            ;;
-    esac
+    echo "Version ${major_ver}.x detected"
 
     local config_src="$KERNCONFDIR/$CONFNAME"
 
@@ -395,25 +353,8 @@ init_build_s2e_module() {
     fi
 
     local cached_module="${KMOD_CACHE_ROOT}/${KMOD_KERNEL_RELEASE}/current/s2e-kprobe.ko"
-    local needs_rebuild=1
 
-    if [ -f "${cached_module}" ]; then
-        needs_rebuild=0
-
-        if find "${WORKDIR}/s2e-kprobe" -type f \( -name '*.c' -o -name '*.h' -o -name 'Makefile' -o -name 'Kbuild' \) -newer "${cached_module}" | grep -q .; then
-            needs_rebuild=1
-        fi
-
-        if [ ${needs_rebuild} -eq 0 ] && [ -f "${KERNELPATH}/Module.symvers" ] && [ "${KERNELPATH}/Module.symvers" -nt "${cached_module}" ]; then
-            needs_rebuild=1
-        fi
-
-        if [ ${needs_rebuild} -eq 0 ] && [ -f "${KERNELPATH}/include/generated/utsrelease.h" ] && [ "${KERNELPATH}/include/generated/utsrelease.h" -nt "${cached_module}" ]; then
-            needs_rebuild=1
-        fi
-    fi
-
-    if [ ${needs_rebuild} -eq 0 ]; then
+    if s2e_kmod_cache_is_current "${WORKDIR}/s2e-kprobe" "${cached_module}" "${KERNELPATH}"; then
         info "s2e-kprobe cache is up to date for kernel ${KMOD_KERNEL_RELEASE} - skipping compilation"
         KMOD_REBUILT=0
         return 0
@@ -562,14 +503,7 @@ sync_s2e_module() {
             error "Could not find compiled s2e-kprobe.ko under ${WORKDIR}/s2e-kprobe"
         fi
 
-        build_id="$(date +%Y%m%d-%H%M%S)"
-        release_cache_dir="${KMOD_CACHE_ROOT}/${kernel_release}/${build_id}"
-        mkdir -p "${release_cache_dir}"
-        cp "${module_path}" "${release_cache_dir}/s2e-kprobe.ko"
-        ln -sfn "${build_id}" "${KMOD_CACHE_ROOT}/${kernel_release}/current"
-
-        info "Published module: ${release_cache_dir}/s2e-kprobe.ko"
-        info "Updated current link: ${KMOD_CACHE_ROOT}/${kernel_release}/current"
+        publish_s2e_kmod_to_cache "${KMOD_CACHE_ROOT}" "${kernel_release}" "${module_path}"
     }
 }
 
@@ -683,9 +617,7 @@ create_snapshot() {
         # image inside .ready. If image.raw.s2e was created in a prior run and
         # anything touched image.raw since then, the mtime will mismatch and
         # S2E will refuse to load the snapshot.
-        info "Creating fresh image.raw.s2e from image.raw..."
-        rm -f "${QEMUIMGS2E}" "${QEMUIMGS2E}.ready"
-        cp --reflink=auto "${QEMUIMG}" "${QEMUIMGS2E}"
+        create_fresh_snapshot_image "${QEMUIMG}" "${QEMUIMGS2E}"
 
         info "Booting VM from GRUB..."
         info "launch.sh in the guest will send '?!?MAGIC?!?s ready' once stable."
@@ -708,35 +640,8 @@ create_snapshot() {
 
         local qemu_pid=$!
         local timeout=180
-        local elapsed=0
-
         info "Waiting for snapshot file (PID: ${qemu_pid}, timeout: ${timeout}s)..."
-        while [ ${elapsed} -lt ${timeout} ]; do
-            if [ -f "${QEMUIMGS2E}.ready" ]; then
-                info "Snapshot file detected!"
-                sleep 2
-                kill ${qemu_pid} 2>/dev/null || true
-                wait ${qemu_pid} 2>/dev/null || true
-                break
-            fi
-
-            sleep 2
-            elapsed=$((elapsed + 2))
-            if ! kill -0 ${qemu_pid} 2>/dev/null; then
-                warn "QEMU exited early (may have saved snapshot and quit normally)"
-                break
-            fi
-        done
-
-        if [ ${elapsed} -ge ${timeout} ]; then
-            warn "Timeout waiting for snapshot — killing QEMU"
-            kill -9 ${qemu_pid} 2>/dev/null || true
-            wait ${qemu_pid} 2>/dev/null || true
-        fi
-
-        if [ ! -f "${QEMUIMGS2E}.ready" ]; then
-            error "Snapshot file ${QEMUIMGS2E}.ready was NOT created. Check serial output."
-        fi
+        wait_for_snapshot_ready "${QEMUIMGS2E}" "${qemu_pid}" "${timeout}" "QEMU exited early (may have saved snapshot and quit normally)" "Timeout waiting for snapshot — killing QEMU"
 
         info "Snapshot created successfully: ${QEMUIMGS2E}.ready"
     }
@@ -745,7 +650,8 @@ create_snapshot() {
 
 create_manifest() {
     info "Generating S2E Manifest"
-    local kernel_version="${KERNEL#v}"
+    local kernel_version
+    kernel_version=$(kernel_version_from_tag "${KERNEL}")
     cat > "${OUTPUTDIR}/image.json" <<EOF
 {
     "version": 3,
